@@ -1221,6 +1221,151 @@ def positive_ion_ff_absorption(nu, T, number_densities, ne):
     return alpha_total
 
 
+def positive_ion_ff_absorption_jit(nu, T, species_Z, species_charge, number_densities, ne):
+    """
+    JIT-compatible free-free absorption from positively charged ions.
+
+    This is a JIT-compatible version of positive_ion_ff_absorption that takes
+    arrays instead of a dictionary, allowing it to be traced by JAX.
+
+    Computes the total free-free absorption coefficient from all positive ions,
+    using Peach 1970 departure coefficients for He II, C II, Si II, and Mg II,
+    and the hydrogenic approximation for all other species.
+
+    Parameters
+    ----------
+    nu : float or array
+        Frequency in Hz
+    T : float
+        Temperature in K
+    species_Z : array
+        Atomic numbers of species (e.g., 2 for He, 6 for C, 12 for Mg, 14 for Si)
+    species_charge : array
+        Ionic charges (1 for II, 2 for III, etc.)
+    number_densities : array
+        Number densities in cm⁻³ for each species
+    ne : float
+        Electron number density in cm⁻³
+
+    Returns
+    -------
+    float or array
+        Linear absorption coefficient α in cm⁻¹
+
+    Notes
+    -----
+    Species with Peach 1970 departure coefficients (identified by Z and charge=1):
+    - He II (Z=2): He_II
+    - C II (Z=6): C_II
+    - Si II (Z=14): Si_II
+    - Mg II (Z=12): Mg_II
+
+    For these species:
+    α = α_hydrogenic × (1 + D(T, σ))
+
+    where σ = hν/(Ryd × Z²) and D is the departure coefficient.
+
+    For all other positive ions, uses the uncorrected hydrogenic approximation.
+
+    References
+    ----------
+    Peach+ 1970: https://ui.adsabs.harvard.edu/abs/1970MmRAS..73....1P
+    """
+    nu = jnp.asarray(nu)
+    species_Z = jnp.asarray(species_Z)
+    species_charge = jnp.asarray(species_charge)
+    number_densities = jnp.asarray(number_densities)
+
+    n_species = len(species_Z)
+
+    # Precompute sigma for all possible charges (we only handle charge 1 and 2)
+    # sigma = hν/(Ryd × charge²)
+    sigma_charge1 = hplanck_eV * nu / Rydberg_eV
+    sigma_charge2 = hplanck_eV * nu / (Rydberg_eV * 4.0)
+
+    def process_one_species(i, accum):
+        """Process one species and accumulate its contribution."""
+        alpha_total, ndens_Z1_accum, ndens_Z2_accum = accum
+
+        Z = species_Z[i]
+        charge = species_charge[i]
+        ndens = number_densities[i]
+
+        # Skip neutral species (charge <= 0)
+        is_positive = charge > 0
+
+        # Check if this species has a Peach departure coefficient
+        # He_II: Z=2, charge=1
+        # C_II: Z=6, charge=1
+        # Si_II: Z=14, charge=1
+        # Mg_II: Z=12, charge=1
+        is_He_II = (Z == 2) & (charge == 1)
+        is_C_II = (Z == 6) & (charge == 1)
+        is_Si_II = (Z == 14) & (charge == 1)
+        is_Mg_II = (Z == 12) & (charge == 1)
+        has_peach = is_He_II | is_C_II | is_Si_II | is_Mg_II
+
+        # Compute sigma for this species (use charge 1 since all Peach species have charge 1)
+        sigma = jnp.where(charge == 1, sigma_charge1, sigma_charge2)
+
+        # Get departure coefficient (0 for species without Peach corrections)
+        D_He = jnp.where(is_He_II, peach1970.D_He_II(T, sigma), 0.0)
+        D_C = jnp.where(is_C_II, peach1970.D_C_II(T, sigma), 0.0)
+        D_Si = jnp.where(is_Si_II, peach1970.D_Si_II(T, sigma), 0.0)
+        D_Mg = jnp.where(is_Mg_II, peach1970.D_Mg_II(T, sigma), 0.0)
+        D = D_He + D_C + D_Si + D_Mg
+
+        # Hydrogenic absorption for species with Peach correction
+        alpha_hydrogenic = hydrogenic_ff_absorption(nu, T, charge, ndens, ne)
+        alpha_peach = alpha_hydrogenic * (1.0 + D)
+
+        # Update alpha_total for Peach species
+        alpha_total = jnp.where(
+            is_positive & has_peach,
+            alpha_total + alpha_peach,
+            alpha_total
+        )
+
+        # Accumulate number densities by charge for non-Peach species
+        ndens_Z1_accum = jnp.where(
+            is_positive & ~has_peach & (charge == 1),
+            ndens_Z1_accum + ndens,
+            ndens_Z1_accum
+        )
+        ndens_Z2_accum = jnp.where(
+            is_positive & ~has_peach & (charge == 2),
+            ndens_Z2_accum + ndens,
+            ndens_Z2_accum
+        )
+
+        return (alpha_total, ndens_Z1_accum, ndens_Z2_accum)
+
+    # Initialize accumulators
+    alpha_init = jnp.zeros_like(nu)
+    ndens_Z1_init = jnp.zeros(())
+    ndens_Z2_init = jnp.zeros(())
+
+    # Loop over all species using JAX's fori_loop
+    alpha_total, ndens_Z1, ndens_Z2 = jax.lax.fori_loop(
+        0, n_species, process_one_species,
+        (alpha_init, ndens_Z1_init, ndens_Z2_init)
+    )
+
+    # Add contributions from accumulated non-Peach species
+    alpha_total = jnp.where(
+        ndens_Z1 > 0,
+        alpha_total + hydrogenic_ff_absorption(nu, T, 1, ndens_Z1, ne),
+        alpha_total
+    )
+    alpha_total = jnp.where(
+        ndens_Z2 > 0,
+        alpha_total + hydrogenic_ff_absorption(nu, T, 2, ndens_Z2, ne),
+        alpha_total
+    )
+
+    return alpha_total
+
+
 def metal_bf_absorption(nu, T, number_densities):
     """
     Metal bound-free photoionization absorption from TOPBase and NORAD.
