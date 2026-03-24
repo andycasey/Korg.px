@@ -1423,7 +1423,8 @@ def synthesize_jit(
             vdW_alpha = linelist_data.vdW_alpha[line_idx]
             mass = linelist_data.mass[line_idx]
 
-            def add_to_layer(alpha_layer, layer_idx):
+            def compute_line_for_layer(layer_idx):
+                """Compute line absorption for a single layer at all wavelengths."""
                 T_i = T_layers[layer_idx]
                 ne_i = ne_calc[layer_idx]
                 nH_I = nH_I_all[layer_idx]
@@ -1456,28 +1457,32 @@ def synthesize_jit(
                 # Convert to wavelength units
                 gamma_L = gamma_total * wl_center**2 / (4 * jnp.pi * c_cgs)
 
-                # Line strength
-                # n * sigma = n/U * g * f * (πe²/mc) * exp(-E_lower/kT) * (1 - exp(-hν/kT))
+                # Line strength coefficient
+                # The line absorption uses: α = n/U * gf * σ_line * levels_factor * φ(λ)
+                # where σ_line converts to wavelength units
                 from .constants import electron_charge_cgs, electron_mass_cgs, hplanck_eV
-                sigma_e = jnp.pi * electron_charge_cgs**2 / (electron_mass_cgs * c_cgs)
+                sigma_line = (jnp.pi * electron_charge_cgs**2 / (electron_mass_cgs * c_cgs)) * (wl_center**2 / c_cgs)
                 nu = c_cgs / wl_center
                 stim_correction = 1 - jnp.exp(-hplanck_eV * nu / (kboltz_eV * T_i))
                 boltzmann = jnp.exp(-E_lower / (kboltz_eV * T_i))
 
+                # levels_factor = exp(-E_lower/kT) - exp(-E_upper/kT) = exp(-E_lower/kT) * (1 - exp(-hν/kT))
+                levels_factor = boltzmann * stim_correction
                 amplitude = (n_species / jnp.clip(U, 1e-10, jnp.inf) *
-                            10**log_gf * sigma_e * boltzmann * stim_correction)
+                            10**log_gf * sigma_line * levels_factor)
 
                 # Compute profile at all wavelengths
                 def profile_at_wl(wl):
                     return _line_profile_jit(wl_center, sigma_D, gamma_L, amplitude, wl)
 
                 alpha_line = jax.vmap(profile_at_wl)(wavelengths_cm)
+                return alpha_line
 
-                return alpha_layer + alpha_line, None
-
-            # Add line to all layers
-            alpha_new, _ = jax.lax.scan(add_to_layer, alpha, jnp.arange(n_layers))
-            return alpha_new, None
+            # Compute line absorption for ALL layers at once using vmap
+            # alpha_line_all_layers has shape (n_layers, n_wl)
+            alpha_line_all_layers = jax.vmap(compute_line_for_layer)(jnp.arange(n_layers))
+            
+            return alpha + alpha_line_all_layers, None
 
         # Process all lines
         alpha_final, _ = jax.lax.scan(process_line, alpha, jnp.arange(n_lines))

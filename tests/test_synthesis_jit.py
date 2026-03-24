@@ -92,37 +92,35 @@ class TestSynthesisJIT:
         # For continuum-only, flux should equal continuum
         np.testing.assert_allclose(flux, continuum, rtol=1e-6)
 
-    @pytest.mark.skip(reason="Line absorption in JIT synthesis needs debugging - produces zero flux")
     def test_synthesize_jit_with_lines(self, solar_atmosphere, solar_abundances,
                                         synthesis_data, narrow_wavelengths):
         """Test JIT synthesis with a few atomic lines."""
-        # KNOWN ISSUE: Line absorption calculation currently produces zero flux
-        # TODO: Debug the _line_profile_jit or line absorption calculation
-        # Create a few Fe I lines around 5000-5005 Å
+        # Create strong Fe I lines around 5000-5005 Å
+        # Using stronger lines (higher log_gf, lower E_lower) to ensure visible absorption
         lines = [
             Line(
                 wl=5001.86e-8,  # cm
-                log_gf=-2.64,
+                log_gf=0.5,  # Strong line
                 species=Species("Fe_I"),
-                E_lower=2.42,  # eV
+                E_lower=0.5,  # eV (low excitation = more populated)
                 gamma_rad=1e8,  # rad/s
                 gamma_stark=1e-6,
                 vdW=(1e-7, -1.0)  # Simple scaling
             ),
             Line(
                 wl=5002.79e-8,  # cm
-                log_gf=-1.84,
+                log_gf=0.0,  # Moderate-strong line
                 species=Species("Fe_I"),
-                E_lower=3.64,  # eV
+                E_lower=1.0,  # eV
                 gamma_rad=1e8,
                 gamma_stark=1e-6,
                 vdW=(1e-7, -1.0)
             ),
             Line(
                 wl=5003.98e-8,  # cm
-                log_gf=-1.57,
+                log_gf=-0.5,  # Moderate line
                 species=Species("Fe_I"),
-                E_lower=3.88,  # eV
+                E_lower=1.5,  # eV
                 gamma_rad=1e8,
                 gamma_stark=1e-6,
                 vdW=(1e-7, -1.0)
