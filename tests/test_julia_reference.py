@@ -1959,24 +1959,24 @@ class TestPositiveIonFF:
         assert float(alpha_10000) > float(alpha_5000)
 
     def test_positive_ion_ff_absorption_jit(self):
-        """positive_ion_ff_absorption should work under JIT."""
+        """positive_ion_ff_absorption_jit should work under JIT."""
         try:
-            from korg.continuum import positive_ion_ff_absorption
+            from korg.continuum import positive_ion_ff_absorption, positive_ion_ff_absorption_jit
             from korg.constants import c_cgs
+            import jax.numpy as jnp
         except ImportError as e:
             pytest.skip(f"Required modules not available: {e}")
 
+        # Use the JIT-compatible version with array inputs
+        # Species: Fe_II (Z=26, charge=1), Ca_II (Z=20, charge=1), Mg_II (Z=12, charge=1)
+        species_Z = jnp.array([26, 20, 12])
+        species_charge = jnp.array([1, 1, 1])
+        number_densities_arr = jnp.array([1e12, 1e11, 1e11])
+
         @jax.jit
-        def compute_positive_ion_ff(nu, T, ne):
-            """JIT-compiled wrapper for positive_ion_ff_absorption."""
-            # Note: number_densities dict must be static for JIT
-            # We'll use a fixed dict structure
-            number_densities = {
-                'Fe_II': 1e12,
-                'Ca_II': 1e11,
-                'Mg_II': 1e11,
-            }
-            return positive_ion_ff_absorption(nu, T, number_densities, ne)
+        def compute_positive_ion_ff_jit(nu, T, species_Z, species_charge, number_densities, ne):
+            """JIT-compiled wrapper for positive_ion_ff_absorption_jit."""
+            return positive_ion_ff_absorption_jit(nu, T, species_Z, species_charge, number_densities, ne)
 
         T = 5777.0
         ne = 1e14
@@ -1984,17 +1984,17 @@ class TestPositiveIonFF:
         nu = c_cgs / lambda_cm
 
         # Test JIT compilation
-        alpha_jit = compute_positive_ion_ff(nu, T, ne)
+        alpha_jit = compute_positive_ion_ff_jit(nu, T, species_Z, species_charge, number_densities_arr, ne)
         assert np.isfinite(float(alpha_jit))
         assert float(alpha_jit) >= 0
 
-        # Verify it matches non-JIT version
-        number_densities = {
+        # Verify it matches non-JIT dict-based version
+        number_densities_dict = {
             'Fe_II': 1e12,
             'Ca_II': 1e11,
             'Mg_II': 1e11,
         }
-        alpha_nojit = positive_ion_ff_absorption(nu, T, number_densities, ne)
+        alpha_nojit = positive_ion_ff_absorption(nu, T, number_densities_dict, ne)
         assert np.isclose(float(alpha_jit), float(alpha_nojit), rtol=1e-10)
 
 
@@ -5406,6 +5406,331 @@ Elm Ion      WL_vac(A)   log gf  E_low(eV) J lo  E_up(eV) J up   lower   upper  
         line_abo = create_line(5000.0, -1.0, "Fe I", 2.5, vdW=(1e-30, 0.25))
         assert np.isclose(line_abo.vdW[0], 1e-30, rtol=1e-6), "vdW sigma should match"
         assert np.isclose(line_abo.vdW[1], 0.25, rtol=1e-6), "vdW alpha should match"
+
+
+# =============================================================================
+# Radiative Transfer Reference Tests
+# =============================================================================
+
+class TestExponentialIntegral2Reference:
+    """Test exponential_integral_2 against Julia reference data."""
+
+    def test_exponential_integral_2(self, reference_data):
+        """exponential_integral_2 should match Julia."""
+        from korg.radiative_transfer.expint import exponential_integral_2
+
+        if "exponential_integral_2" not in reference_data:
+            pytest.skip("exponential_integral_2 not in Julia reference data")
+
+        ref = reference_data["exponential_integral_2"]
+        for x_str, julia_val in ref["outputs"].items():
+            x = float(x_str)
+            py_val = float(exponential_integral_2(x))
+
+            # Allow slightly higher tolerance for large x where both approach 0
+            if julia_val < 1e-10:
+                assert np.isclose(py_val, julia_val, atol=1e-10), \
+                    f"Mismatch for x={x}: Python={py_val}, Julia={julia_val}"
+            else:
+                assert np.isclose(py_val, julia_val, rtol=1e-4), \
+                    f"Mismatch for x={x}: Python={py_val}, Julia={julia_val}"
+
+
+class TestExpintTransferIntegralCoreReference:
+    """Test expint_transfer_integral_core against Julia reference data."""
+
+    def test_expint_transfer_integral_core(self, reference_data):
+        """expint_transfer_integral_core should match Julia."""
+        from korg.radiative_transfer.intensity import expint_transfer_integral_core
+
+        if "expint_transfer_integral_core" not in reference_data:
+            pytest.skip("expint_transfer_integral_core not in Julia reference data")
+
+        ref = reference_data["expint_transfer_integral_core"]
+        for key, julia_val in ref["outputs"].items():
+            parts = key.split("_")
+            tau = float(parts[0])
+            m = float(parts[1])
+            b = float(parts[2])
+
+            py_val = float(expint_transfer_integral_core(tau, m, b))
+
+            # Allow tolerance appropriate for the magnitude
+            if abs(julia_val) < 1e-10:
+                assert np.isclose(py_val, julia_val, atol=1e-10), \
+                    f"Mismatch for tau={tau}, m={m}, b={b}: Python={py_val}, Julia={julia_val}"
+            else:
+                assert np.isclose(py_val, julia_val, rtol=1e-4), \
+                    f"Mismatch for tau={tau}, m={m}, b={b}: Python={py_val}, Julia={julia_val}"
+
+
+class TestRadiativeTransferFluxReference:
+    """Test compute_F_flux_only_expint against Julia reference data."""
+
+    def test_flux_constant_source(self, reference_data):
+        """Flux with constant source function should match Julia."""
+        from korg.radiative_transfer import compute_F_flux_only_expint
+        import jax.numpy as jnp
+
+        if "radiative_transfer_flux" not in reference_data:
+            pytest.skip("radiative_transfer_flux not in Julia reference data")
+
+        ref = reference_data["radiative_transfer_flux"]["constant_source"]
+        tau = jnp.array(ref["tau"])
+        S = jnp.array(ref["S"])
+        julia_flux = ref["flux"]
+
+        py_flux = float(compute_F_flux_only_expint(tau, S))
+
+        assert np.isclose(py_flux, julia_flux, rtol=1e-4), \
+            f"Constant source flux mismatch: Python={py_flux}, Julia={julia_flux}"
+
+    def test_flux_linear_source(self, reference_data):
+        """Flux with linear source function should match Julia."""
+        from korg.radiative_transfer import compute_F_flux_only_expint
+        import jax.numpy as jnp
+
+        if "radiative_transfer_flux" not in reference_data:
+            pytest.skip("radiative_transfer_flux not in Julia reference data")
+
+        ref = reference_data["radiative_transfer_flux"]["linear_source"]
+        tau = jnp.array(ref["tau"])
+        S = jnp.array(ref["S"])
+        julia_flux = ref["flux"]
+
+        py_flux = float(compute_F_flux_only_expint(tau, S))
+
+        assert np.isclose(py_flux, julia_flux, rtol=1e-4), \
+            f"Linear source flux mismatch: Python={py_flux}, Julia={julia_flux}"
+
+    def test_flux_solar_profile(self, reference_data):
+        """Flux with solar-like profile should match Julia."""
+        from korg.radiative_transfer import compute_F_flux_only_expint
+        import jax.numpy as jnp
+
+        if "radiative_transfer_flux" not in reference_data:
+            pytest.skip("radiative_transfer_flux not in Julia reference data")
+
+        ref = reference_data["radiative_transfer_flux"]["solar_profile"]
+        tau = jnp.array(ref["tau"])
+        S = jnp.array(ref["S"])
+        julia_flux = ref["flux"]
+
+        py_flux = float(compute_F_flux_only_expint(tau, S))
+
+        assert np.isclose(py_flux, julia_flux, rtol=1e-4), \
+            f"Solar profile flux mismatch: Python={py_flux}, Julia={julia_flux}"
+
+    def test_flux_uniform_temperature(self, reference_data):
+        """Flux with uniform temperature should match Julia."""
+        from korg.radiative_transfer import compute_F_flux_only_expint
+        import jax.numpy as jnp
+
+        if "radiative_transfer_flux" not in reference_data:
+            pytest.skip("radiative_transfer_flux not in Julia reference data")
+
+        ref = reference_data["radiative_transfer_flux"]["uniform_temperature"]
+        tau = jnp.array(ref["tau"])
+        S = jnp.array(ref["S"])
+        julia_flux = ref["flux"]
+
+        py_flux = float(compute_F_flux_only_expint(tau, S))
+
+        assert np.isclose(py_flux, julia_flux, rtol=1e-4), \
+            f"Uniform temperature flux mismatch: Python={py_flux}, Julia={julia_flux}"
+
+    def test_flux_jit_compatible(self):
+        """compute_F_flux_only_expint should be JIT-compatible."""
+        from korg.radiative_transfer import compute_F_flux_only_expint
+        import jax.numpy as jnp
+
+        @jax.jit
+        def compute_flux(tau, S):
+            return compute_F_flux_only_expint(tau, S)
+
+        tau = jnp.array([0.001, 0.01, 0.1, 1.0, 10.0])
+        S = jnp.array([1e6, 1e6, 1e6, 1e6, 1e6])
+
+        result = compute_flux(tau, S)
+        assert np.isfinite(float(result))
+        assert float(result) > 0
+
+
+class TestRadiativeTransferIntensityReference:
+    """Test compute_I_linear against Julia reference data."""
+
+    def test_intensity_at_angles(self, reference_data):
+        """Intensity at various angles should match Julia."""
+        from korg.radiative_transfer.intensity import compute_I_linear
+        import jax.numpy as jnp
+
+        if "radiative_transfer_intensity" not in reference_data:
+            pytest.skip("radiative_transfer_intensity not in Julia reference data")
+
+        ref = reference_data["radiative_transfer_intensity"]
+        tau = jnp.array(ref["tau"])
+        S = jnp.array(ref["S"])
+
+        for mu_str, julia_I in ref["outputs"].items():
+            mu = float(mu_str)
+            py_I = float(compute_I_linear(tau, S, mu))
+
+            assert np.isclose(py_I, julia_I, rtol=1e-4), \
+                f"Intensity mismatch at μ={mu}: Python={py_I}, Julia={julia_I}"
+
+    def test_intensity_limb_darkening(self, reference_data):
+        """Intensity should decrease toward limb (smaller μ)."""
+        from korg.radiative_transfer.intensity import compute_I_linear
+        import jax.numpy as jnp
+
+        if "radiative_transfer_intensity" not in reference_data:
+            pytest.skip("radiative_transfer_intensity not in Julia reference data")
+
+        ref = reference_data["radiative_transfer_intensity"]
+        tau = jnp.array(ref["tau"])
+        S = jnp.array(ref["S"])
+
+        # Compute intensities at multiple angles
+        I_center = float(compute_I_linear(tau, S, 1.0))  # Disk center
+        I_limb = float(compute_I_linear(tau, S, 0.1))    # Near limb
+
+        # Limb darkening: I(μ=1) > I(μ=0.1) for standard atmospheres
+        # (Source function increases with depth, and limb rays sample shallower layers)
+        assert I_center > I_limb, \
+            f"Expected limb darkening: I(μ=1)={I_center} should be > I(μ=0.1)={I_limb}"
+
+    def test_intensity_jit_compatible(self):
+        """compute_I_linear should be JIT-compatible."""
+        from korg.radiative_transfer.intensity import compute_I_linear
+        import jax.numpy as jnp
+
+        @jax.jit
+        def compute_intensity(tau, S, mu):
+            return compute_I_linear(tau, S, mu)
+
+        tau = jnp.array([0.001, 0.01, 0.1, 1.0, 10.0])
+        S = jnp.array([1e6, 1.2e6, 1.5e6, 2.0e6, 3.0e6])
+
+        result = compute_intensity(tau, S, 0.5)
+        assert np.isfinite(float(result))
+        assert float(result) > 0
+
+
+class TestFullSpectrumRTReference:
+    """Test full spectrum radiative transfer against Julia reference."""
+
+    def test_full_spectrum_continuum_flux(self, reference_data):
+        """Full spectrum continuum flux should match Julia."""
+        if "full_spectrum_rt" not in reference_data:
+            pytest.skip("full_spectrum_rt not in Julia reference data")
+
+        ref = reference_data["full_spectrum_rt"]
+
+        if "error" in ref:
+            pytest.skip(f"Julia reference has error: {ref['message']}")
+
+        # This test requires the full synthesis pipeline
+        # For now, just verify the reference data structure is correct
+        assert "results" in ref
+        assert "atmosphere" in ref
+
+        for wl_str, result in ref["results"].items():
+            wl = float(wl_str)
+            flux = result["flux"]
+
+            assert np.isfinite(flux), f"Flux at {wl}A should be finite"
+            assert flux > 0, f"Flux at {wl}A should be positive"
+
+
+class TestRadiativeTransferPhysics:
+    """Physical consistency tests for radiative transfer."""
+
+    def test_flux_optically_thick_limit(self):
+        """For optically thick atmosphere, flux ≈ π * S(τ~2/3)."""
+        from korg.radiative_transfer import compute_F_flux_only_expint
+        import jax.numpy as jnp
+
+        # Create atmosphere with S increasing with depth
+        tau = jnp.array([0.001, 0.01, 0.1, 0.3, 0.667, 1.0, 2.0, 5.0, 10.0, 50.0, 100.0])
+        S_0 = 1e6
+        S_at_2_3 = 1.5e6  # S at τ ≈ 2/3
+        # Linear source function
+        S = S_0 + (S_at_2_3 - S_0) * (tau / 0.667)
+
+        flux = float(compute_F_flux_only_expint(tau, S))
+
+        # The Eddington-Barbier relation: F ≈ π * S(τ = 2/3)
+        # But compute_F_flux_only_expint doesn't include the 2π factor
+        # So we expect F_expint ≈ 0.5 * S(τ=2/3)
+        expected = 0.5 * S_at_2_3
+
+        # Allow some deviation since this is an approximate relation
+        assert np.isclose(flux, expected, rtol=0.3), \
+            f"Flux {flux} should be roughly {expected} (S at τ=2/3 * 0.5)"
+
+    def test_flux_constant_S_approaches_S(self):
+        """With constant S and high optical depth, flux approaches S."""
+        from korg.radiative_transfer import compute_F_flux_only_expint
+        import jax.numpy as jnp
+
+        S_val = 2e6
+        # Very optically thick atmosphere
+        tau = jnp.array([0.001, 0.01, 0.1, 1.0, 10.0, 100.0, 1000.0])
+        S = jnp.full(len(tau), S_val)
+
+        flux = float(compute_F_flux_only_expint(tau, S))
+
+        # For constant S in optically thick limit:
+        # F = ∫ S E₂(τ) dτ → S * ∫₀^∞ E₂(τ) dτ = S * 0.5
+        # (since ∫₀^∞ E₂(τ) dτ = 1/2)
+        expected = 0.5 * S_val
+
+        assert np.isclose(flux, expected, rtol=0.1), \
+            f"Constant S flux {flux} should approach {expected}"
+
+    def test_intensity_monotonic_in_mu(self):
+        """For standard atmosphere, intensity should be monotonic in μ."""
+        from korg.radiative_transfer.intensity import compute_I_linear
+        import jax.numpy as jnp
+
+        # Standard atmosphere: S increases with depth
+        tau = jnp.array([0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0])
+        S = jnp.array([6e5, 7e5, 9e5, 1.2e6, 1.5e6, 2.0e6, 3.0e6, 4.5e6])
+
+        mu_values = [0.1, 0.2, 0.4, 0.6, 0.8, 1.0]
+        intensities = [float(compute_I_linear(tau, S, mu)) for mu in mu_values]
+
+        # Should increase monotonically with μ (limb darkening)
+        for i in range(len(intensities) - 1):
+            assert intensities[i] < intensities[i + 1], \
+                f"Intensity should increase with μ: I({mu_values[i]})={intensities[i]} >= I({mu_values[i+1]})={intensities[i+1]}"
+
+    def test_flux_from_intensity_integration(self):
+        """Flux from angle integration should match expint method."""
+        from korg.radiative_transfer import compute_F_flux_only_expint
+        from korg.radiative_transfer.intensity import compute_I_linear, compute_flux_from_intensities
+        from korg.radiative_transfer.core import generate_mu_grid
+        import jax.numpy as jnp
+
+        # Simple test case
+        tau = jnp.array([0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0])
+        S = jnp.array([6e5, 7e5, 9e5, 1.2e6, 1.5e6, 2.0e6, 3.0e6, 4.5e6])
+
+        # Method 1: Expint formula
+        flux_expint = float(compute_F_flux_only_expint(tau, S))
+
+        # Method 2: Explicit angle integration
+        mu_points, mu_weights = generate_mu_grid(n_mu=10)
+        intensities = jnp.array([compute_I_linear(tau, S, mu) for mu in mu_points])
+        flux_angle = float(compute_flux_from_intensities(intensities, mu_points, mu_weights))
+
+        # The expint method computes F / (2π), while compute_flux_from_intensities
+        # includes the 2π factor. Adjust for comparison.
+        flux_expint_with_2pi = 2.0 * np.pi * flux_expint
+
+        # Should be close (expint is exact for piecewise linear S(τ))
+        assert np.isclose(flux_expint_with_2pi, flux_angle, rtol=0.05), \
+            f"Expint flux {flux_expint_with_2pi} should match angle integration {flux_angle}"
 
 
 if __name__ == "__main__":

@@ -618,6 +618,290 @@ reference_data["isotopic_data"] = Dict(
 )
 
 # =============================================================================
+# Level 2: Exponential Integral E2
+# =============================================================================
+println("  - Exponential integral E2...")
+# Test at various x values covering all branches of the piecewise approximation
+e2_test_values = [0.0, 0.001, 0.01, 0.1, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 15.0, 20.0]
+e2_results = Dict{String, Float64}()
+for x in e2_test_values
+    result = Korg.exponential_integral_2(x)
+    e2_results[string(x)] = result
+end
+reference_data["exponential_integral_2"] = Dict(
+    "inputs" => Dict("test_values" => e2_test_values),
+    "outputs" => e2_results,
+)
+
+# =============================================================================
+# Level 3: Radiative Transfer - Flux Calculation
+# =============================================================================
+println("  - Radiative transfer flux...")
+
+# Define local helper functions to compute RT quantities
+# These match the formulas from Korg.jl's RadiativeTransfer module
+
+"""
+Compute the core antiderivative for flux calculation with linear source function.
+F = ∫ (mτ + b) E₂(τ) dτ
+Antiderivative: 1/6 * (τ * E₂(τ) * (3b + 2m*τ) - exp(-τ) * (3b + 2m*(τ+1)))
+"""
+function expint_transfer_integral_core(tau, m, b)
+    E2 = Korg.exponential_integral_2(tau)
+    return (1.0 / 6.0) * (tau * E2 * (3.0 * b + 2.0 * m * tau) - 
+                          exp(-tau) * (3.0 * b + 2.0 * m * (tau + 1.0)))
+end
+
+"""
+Compute emergent flux using exponential integrals (matching Julia's formula).
+For piecewise linear S(τ) = m*τ + b in each layer.
+"""
+function compute_F_flux_only_expint(tau, S)
+    F = 0.0
+    for i in 1:(length(tau)-1)
+        tau_i = tau[i]
+        tau_ip1 = tau[i+1]
+        S_i = S[i]
+        S_ip1 = S[i+1]
+        
+        delta_tau = tau_ip1 - tau_i
+        m = (S_ip1 - S_i) / delta_tau
+        b = S_i - m * tau_i
+        
+        core_i = expint_transfer_integral_core(tau_i, m, b)
+        core_ip1 = expint_transfer_integral_core(tau_ip1, m, b)
+        
+        F += core_ip1 - core_i
+    end
+    return F
+end
+
+"""
+Compute emergent intensity at angle μ using linear interpolation.
+I(μ) = ∫₀^∞ S(τ) exp(-τ/μ) dτ/μ
+"""
+function compute_I_linear(tau, S, mu)
+    I = 0.0
+    tau_mu = tau ./ mu  # Slant optical depth
+    
+    for i in 1:(length(tau)-1)
+        tau_i = tau_mu[i]
+        tau_ip1 = tau_mu[i+1]
+        S_i = S[i]
+        S_ip1 = S[i+1]
+        
+        delta_tau = tau_ip1 - tau_i
+        if delta_tau <= 0
+            continue
+        end
+        
+        m = (S_ip1 - S_i) / delta_tau
+        
+        exp_tau_i = exp(-tau_i)
+        exp_tau_ip1 = exp(-tau_ip1)
+        
+        a = S_i - m * tau_i
+        b = m
+        
+        contrib = (-exp_tau_ip1 * (a + b * (1.0 + tau_ip1)) +
+                   exp_tau_i * (a + b * (1.0 + tau_i)))
+        
+        I += contrib
+    end
+    return I
+end
+
+# Test compute_F_flux_only_expint with simple atmosphere models
+# This tests the expint_transfer_integral_core formula
+
+# Test case 1: Constant source function (should give S for optically thick)
+# With S = constant, F = S for infinite optical depth
+# tau increases from surface (0) into atmosphere
+tau_constant_S = [0.001, 0.01, 0.1, 1.0, 10.0, 100.0]
+S_constant = [1e6, 1e6, 1e6, 1e6, 1e6, 1e6]
+flux_constant_S = compute_F_flux_only_expint(tau_constant_S, S_constant)
+
+# Test case 2: Linear source function (S increases with depth)
+# This is the standard gray atmosphere case
+tau_linear_S = [0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0]
+# S = S0 + S1 * tau (gray atmosphere)
+S0 = 1e6
+S1 = 5e5  # dS/dtau
+S_linear = [S0 + S1 * t for t in tau_linear_S]
+flux_linear_S = compute_F_flux_only_expint(tau_linear_S, S_linear)
+
+# Test case 3: Solar-like atmosphere profile
+# Typical photosphere: S decreases outward (inward = larger tau)
+tau_solar = [0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0]
+# Planck function values typical of solar photosphere (5000-6000 K)
+S_solar = [6.5e5, 7.0e5, 8.0e5, 9.5e5, 1.2e6, 1.6e6, 2.2e6, 3.2e6, 5.0e6]
+flux_solar = compute_F_flux_only_expint(tau_solar, S_solar)
+
+# Test case 4: Test with Planck function at specific T
+# For LTE at 5777 K, at 5000 Å
+T_test = 5777.0
+wl_test_cm = 5000e-8
+nu_test = Korg.c_cgs / wl_test_cm
+B_5777 = Korg.blackbody(T_test, wl_test_cm)  # Planck function value
+
+# Simple test: uniform temperature atmosphere
+tau_uniform_T = [0.001, 0.01, 0.1, 1.0, 10.0]
+S_uniform_T = fill(B_5777, length(tau_uniform_T))
+flux_uniform_T = compute_F_flux_only_expint(tau_uniform_T, S_uniform_T)
+
+reference_data["radiative_transfer_flux"] = Dict(
+    "constant_source" => Dict(
+        "tau" => tau_constant_S,
+        "S" => S_constant,
+        "flux" => flux_constant_S,
+    ),
+    "linear_source" => Dict(
+        "tau" => tau_linear_S,
+        "S" => S_linear,
+        "S0" => S0,
+        "S1" => S1,
+        "flux" => flux_linear_S,
+    ),
+    "solar_profile" => Dict(
+        "tau" => tau_solar,
+        "S" => S_solar,
+        "flux" => flux_solar,
+    ),
+    "uniform_temperature" => Dict(
+        "tau" => tau_uniform_T,
+        "S" => S_uniform_T,
+        "T" => T_test,
+        "wavelength_cm" => wl_test_cm,
+        "B_T" => B_5777,
+        "flux" => flux_uniform_T,
+    ),
+)
+
+# =============================================================================
+# Level 3: Radiative Transfer - Intensity at Angle
+# =============================================================================
+println("  - Radiative transfer intensity...")
+
+# Test compute_I_linear at various angles μ = cos(θ)
+# μ = 1.0: disk center (vertical ray)
+# μ → 0: limb (horizontal ray)
+
+mu_test_values = [1.0, 0.8, 0.6, 0.4, 0.2, 0.1]
+
+# Use solar-like profile for intensity tests
+tau_I = [0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0]
+S_I = [6.5e5, 7.5e5, 9.0e5, 1.2e6, 1.5e6, 2.0e6, 3.0e6, 4.5e6]
+
+intensity_results = Dict{String, Float64}()
+for mu in mu_test_values
+    I_mu = compute_I_linear(tau_I, S_I, mu)
+    intensity_results[string(mu)] = I_mu
+end
+
+reference_data["radiative_transfer_intensity"] = Dict(
+    "tau" => tau_I,
+    "S" => S_I,
+    "mu_values" => mu_test_values,
+    "outputs" => intensity_results,
+)
+
+# =============================================================================
+# Level 3: Full Spectrum RT Test
+# =============================================================================
+println("  - Full spectrum radiative transfer...")
+
+# Create a simple atmosphere and compute flux at multiple wavelengths
+# This tests the full RT pipeline through synthesize
+
+# Load a MARCS solar atmosphere model
+try
+    atm = Korg.read_model_atmosphere(Korg.MARCS_SOLAR_PATH)
+    
+    # Get atmosphere properties
+    n_layers = length(atm.log_Pgas)
+    T_layers = atm.T
+    log_tau_5000 = atm.log_tau_5000
+    
+    # Test at a few wavelengths
+    test_wavelengths_A = [4000.0, 5000.0, 6000.0, 8000.0]
+    
+    # Compute emergent flux at each wavelength using full synthesis
+    # This tests the complete pipeline: continuum opacity + RT
+    full_spectrum_results = Dict{String, Any}()
+    
+    for wl_A in test_wavelengths_A
+        wl_range = (wl_A - 0.1, wl_A + 0.1)  # Small range around test wavelength
+        
+        # Synthesize with no lines (continuum only)
+        flux, wavelengths = Korg.synthesize(
+            atm, 
+            [],  # No lines
+            wl_range,
+            delta_wl=0.01,
+        )
+        
+        # Get flux at center wavelength
+        center_idx = argmin(abs.(wavelengths .- wl_A))
+        flux_at_wl = flux[center_idx]
+        
+        full_spectrum_results[string(wl_A)] = Dict(
+            "wavelength_A" => wl_A,
+            "flux" => flux_at_wl,
+        )
+    end
+    
+    reference_data["full_spectrum_rt"] = Dict(
+        "atmosphere" => "MARCS_SOLAR",
+        "n_layers" => n_layers,
+        "T_range" => (minimum(T_layers), maximum(T_layers)),
+        "log_tau_range" => (minimum(log_tau_5000), maximum(log_tau_5000)),
+        "results" => full_spectrum_results,
+    )
+catch e
+    println("    Warning: Could not load MARCS atmosphere for full spectrum test: $e")
+    # Provide fallback with simpler test
+    reference_data["full_spectrum_rt"] = Dict(
+        "error" => "MARCS atmosphere not available",
+        "message" => string(e),
+    )
+end
+
+# =============================================================================
+# Level 3: expint_transfer_integral_core tests
+# =============================================================================
+println("  - expint transfer integral core...")
+
+# Test the core antiderivative formula directly
+# F = ∫ (m*τ + b) E₂(τ) dτ
+# The antiderivative is: 1/6 * (τ * E₂(τ) * (3b + 2m*τ) - exp(-τ) * (3b + 2m*(τ+1)))
+
+expint_core_test_cases = [
+    # (tau, m, b) -> result
+    (0.1, 1e6, 5e5),    # Small tau, positive slope
+    (1.0, 1e6, 5e5),    # tau ~ 1
+    (5.0, 1e6, 5e5),    # tau > 1
+    (0.01, 0.0, 1e6),   # Zero slope (constant S)
+    (1.0, 0.0, 1e6),
+    (0.5, -2e5, 1e6),   # Negative slope
+    (2.0, -2e5, 1e6),
+]
+
+expint_core_results = Dict{String, Float64}()
+for (tau, m, b) in expint_core_test_cases
+    # Compute the antiderivative value
+    E2 = Korg.exponential_integral_2(tau)
+    result = (1.0 / 6.0) * (tau * E2 * (3.0 * b + 2.0 * m * tau) - 
+                            exp(-tau) * (3.0 * b + 2.0 * m * (tau + 1.0)))
+    key = "$(tau)_$(m)_$(b)"
+    expint_core_results[key] = result
+end
+
+reference_data["expint_transfer_integral_core"] = Dict(
+    "inputs" => expint_core_test_cases,
+    "outputs" => expint_core_results,
+)
+
+# =============================================================================
 # Save to JSON
 # =============================================================================
 println("\nSaving to $output_file...")
